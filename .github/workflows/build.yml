@@ -145,10 +145,10 @@ jobs:
                   super.onServiceConnected()
 
                   val pool = SoundPool.Builder()
-                      .setMaxStreams(4)
+                      .setMaxStreams(8)
                       .setAudioAttributes(
                           AudioAttributes.Builder()
-                              .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                              .setUsage(AudioAttributes.USAGE_GAME)
                               .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                               .build()
                       )
@@ -244,16 +244,17 @@ jobs:
 
           python3 - <<'EOF'
           import wave, struct, math
-          rate = 44100
-          n = int(rate * 0.05)
+          rate = 48000
+          n = int(rate * 0.025)
           w = wave.open("app/src/main/res/raw/tap.wav", "wb")
           w.setnchannels(1)
           w.setsampwidth(2)
           w.setframerate(rate)
           for i in range(n):
               t = i / rate
-              v = math.sin(2 * math.pi * 1800 * t) * math.exp(-t * 90)
-              w.writeframes(struct.pack("<h", int(v * 26000)))
+              attack = min(1.0, i / (rate * 0.001))
+              v = math.sin(2 * math.pi * 2200 * t) * math.exp(-t * 180) * attack
+              w.writeframes(struct.pack("<h", int(v * 24000)))
           w.close()
           EOF
 
