@@ -19,7 +19,7 @@ jobs:
       - name: Generate project files
         run: |
           set -e
-          mkdir -p app/src/main/java/com/yami/tapsound app/src/main/res/raw app/src/main/res/xml app/src/main/res/values
+          mkdir -p app/src/main/java/com/yami/tapsound app/src/main/res/raw app/src/main/res/xml app/src/main/res/values app/src/main/aidl/com/yami/tapsound
 
           cat > settings.gradle.kts <<'EOF'
           pluginManagement {
@@ -63,8 +63,11 @@ jobs:
                   applicationId = "com.yami.tapsound"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 1
-                  versionName = "1.0"
+                  versionCode = 2
+                  versionName = "2.0"
+              }
+              buildFeatures {
+                  aidl = true
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
@@ -74,11 +77,20 @@ jobs:
                   jvmTarget = "17"
               }
           }
+          dependencies {
+              implementation("dev.rikka.shizuku:api:13.1.5")
+              implementation("dev.rikka.shizuku:provider:13.1.5")
+          }
           EOF
 
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <queries>
+                  <package android:name="moe.shizuku.privileged.api" />
+              </queries>
+
               <application
                   android:label="Tap Sound"
                   android:theme="@android:style/Theme.DeviceDefault.Light">
@@ -102,6 +114,14 @@ jobs:
                           android:name="android.accessibilityservice"
                           android:resource="@xml/accessibility_config" />
                   </service>
+
+                  <provider
+                      android:name="rikka.shizuku.ShizukuProvider"
+                      android:authorities="${applicationId}.shizuku"
+                      android:multiprocess="false"
+                      android:enabled="true"
+                      android:exported="true"
+                      android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
               </application>
           </manifest>
           EOF
@@ -122,33 +142,260 @@ jobs:
           </resources>
           EOF
 
+          cat > app/src/main/aidl/com/yami/tapsound/ITouchCallback.aidl <<'EOF'
+          package com.yami.tapsound;
+
+          oneway interface ITouchCallback {
+              void onFingerDown();
+          }
+          EOF
+
+          cat > app/src/main/aidl/com/yami/tapsound/IUserService.aidl <<'EOF'
+          package com.yami.tapsound;
+
+          import com.yami.tapsound.ITouchCallback;
+
+          interface IUserService {
+              void destroy() = 16777114;
+              void start(ITouchCallback callback) = 1;
+          }
+          EOF
+
+          cat > app/src/main/java/com/yami/tapsound/TapAudio.kt <<'EOF'
+          package com.yami.tapsound
+
+          import android.content.Context
+          import android.media.AudioManager
+
+          object TapAudio {
+              private const val PREFS = "tap_prefs"
+              private const val KEY = "volume"
+
+              @Volatile
+              var gain = 0.64f
+
+              private var savedAlarm = -1
+
+              fun percent(ctx: Context): Int =
+                  ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt(KEY, 80)
+
+              fun setPercent(ctx: Context, p: Int) {
+                  ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putInt(KEY, p).apply()
+                  gain = curve(p)
+              }
+
+              fun load(ctx: Context) {
+                  gain = curve(percent(ctx))
+              }
+
+              private fun curve(p: Int): Float {
+                  val x = p / 100f
+                  return x * x
+              }
+
+              // The click uses the ALARM volume channel. We lock that channel at maximum
+              // and control loudness only with the in-app slider.
+              fun pinAlarmMax(ctx: Context) {
+                  try {
+                      val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                      if (savedAlarm < 0) savedAlarm = am.getStreamVolume(AudioManager.STREAM_ALARM)
+                      am.setStreamVolume(
+                          AudioManager.STREAM_ALARM,
+                          am.getStreamMaxVolume(AudioManager.STREAM_ALARM),
+                          0
+                      )
+                  } catch (e: Exception) {
+                  }
+              }
+
+              fun restoreAlarm(ctx: Context) {
+                  if (savedAlarm < 0) return
+                  try {
+                      val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                      am.setStreamVolume(AudioManager.STREAM_ALARM, savedAlarm, 0)
+                  } catch (e: Exception) {
+                  }
+                  savedAlarm = -1
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/yami/tapsound/TouchReaderService.kt <<'EOF'
+          package com.yami.tapsound
+
+          import android.util.Log
+          import java.io.File
+          import java.io.FileInputStream
+          import java.nio.ByteBuffer
+          import java.nio.ByteOrder
+          import kotlin.system.exitProcess
+
+          // Runs in a separate process with shell permission (started by Shizuku).
+          // It only counts new finger contacts. It never reads or stores touch positions.
+          class TouchReaderService : IUserService.Stub() {
+
+              @Volatile
+              private var callback: ITouchCallback? = null
+              @Volatile
+              private var running = false
+
+              override fun destroy() {
+                  running = false
+                  exitProcess(0)
+              }
+
+              override fun start(cb: ITouchCallback?) {
+                  callback = cb
+                  if (running) return
+                  running = true
+                  val eventSize = if (android.os.Process.is64Bit()) 24 else 16
+                  val devices = File("/dev/input").listFiles()?.filter { it.name.startsWith("event") }
+                  if (devices == null) {
+                      Log.e("TapSound", "Cannot list /dev/input")
+                      return
+                  }
+                  for (device in devices) {
+                      val t = Thread { readDevice(device, eventSize) }
+                      t.isDaemon = true
+                      t.start()
+                  }
+              }
+
+              private fun readDevice(device: File, eventSize: Int) {
+                  try {
+                      FileInputStream(device).use { input ->
+                          val buf = ByteArray(eventSize)
+                          val bb = ByteBuffer.wrap(buf).order(ByteOrder.nativeOrder())
+                          val base = eventSize - 8
+                          while (running) {
+                              var got = 0
+                              while (got < eventSize) {
+                                  val n = input.read(buf, got, eventSize - got)
+                                  if (n < 0) return
+                                  got += n
+                              }
+                              val type = bb.getShort(base).toInt() and 0xFFFF
+                              val code = bb.getShort(base + 2).toInt() and 0xFFFF
+                              val value = bb.getInt(base + 4)
+                              // EV_ABS (3), ABS_MT_TRACKING_ID (0x39), value >= 0 means a new finger touched down
+                              if (type == 3 && code == 0x39 && value >= 0) {
+                                  try {
+                                      callback?.onFingerDown()
+                                  } catch (e: Exception) {
+                                  }
+                              }
+                          }
+                      }
+                  } catch (e: Exception) {
+                      Log.e("TapSound", "Reader stopped for ${device.name}: ${e.message}")
+                  }
+              }
+          }
+          EOF
+
           cat > app/src/main/java/com/yami/tapsound/TapSoundService.kt <<'EOF'
           package com.yami.tapsound
 
           import android.accessibilityservice.AccessibilityService
+          import android.content.ComponentName
+          import android.content.ServiceConnection
+          import android.content.pm.PackageManager
           import android.graphics.PixelFormat
           import android.media.AudioAttributes
           import android.media.SoundPool
+          import android.os.IBinder
           import android.view.Gravity
           import android.view.MotionEvent
           import android.view.View
           import android.view.WindowManager
           import android.view.accessibility.AccessibilityEvent
+          import rikka.shizuku.Shizuku
 
           class TapSoundService : AccessibilityService() {
+
+              companion object {
+                  @Volatile
+                  var shizukuActive = false
+                  @Volatile
+                  var running = false
+              }
 
               private var soundPool: SoundPool? = null
               private var soundId = 0
               private var overlay: View? = null
+              private var bound = false
+
+              private val touchCallback = object : ITouchCallback.Stub() {
+                  override fun onFingerDown() {
+                      playTap()
+                  }
+              }
+
+              private val userServiceArgs by lazy {
+                  Shizuku.UserServiceArgs(ComponentName(packageName, TouchReaderService::class.java.name))
+                      .daemon(false)
+                      .processNameSuffix("touch")
+                      .debuggable(false)
+                      .version(1)
+              }
+
+              private val connection = object : ServiceConnection {
+                  override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+                      if (binder == null || !binder.pingBinder()) return
+                      try {
+                          val svc = IUserService.Stub.asInterface(binder)
+                          svc.start(touchCallback)
+                          shizukuActive = true
+                      } catch (e: Exception) {
+                          shizukuActive = false
+                      }
+                  }
+
+                  override fun onServiceDisconnected(name: ComponentName?) {
+                      shizukuActive = false
+                      bound = false
+                  }
+              }
+
+              private val binderReceived = Shizuku.OnBinderReceivedListener { tryBindShizuku() }
+
+              private val binderDead = Shizuku.OnBinderDeadListener {
+                  shizukuActive = false
+                  bound = false
+              }
+
+              private val permissionResult =
+                  Shizuku.OnRequestPermissionResultListener { _, result ->
+                      if (result == PackageManager.PERMISSION_GRANTED) tryBindShizuku()
+                  }
+
+              private fun tryBindShizuku() {
+                  if (bound) return
+                  try {
+                      if (!Shizuku.pingBinder()) return
+                      if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) return
+                      Shizuku.bindUserService(userServiceArgs, connection)
+                      bound = true
+                  } catch (e: Throwable) {
+                  }
+              }
+
+              private fun playTap() {
+                  val g = TapAudio.gain
+                  soundPool?.play(soundId, g, g, 1, 0, 1f)
+              }
 
               override fun onServiceConnected() {
                   super.onServiceConnected()
+                  running = true
+                  TapAudio.load(this)
+                  TapAudio.pinAlarmMax(this)
 
                   val pool = SoundPool.Builder()
                       .setMaxStreams(8)
                       .setAudioAttributes(
                           AudioAttributes.Builder()
-                              .setUsage(AudioAttributes.USAGE_GAME)
+                              .setUsage(AudioAttributes.USAGE_ALARM)
                               .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                               .build()
                       )
@@ -156,6 +403,7 @@ jobs:
                   soundId = pool.load(this, R.raw.tap, 1)
                   soundPool = pool
 
+                  // Fallback: single-touch detection. Only plays when the multi-touch reader is not active.
                   val wm = getSystemService(WINDOW_SERVICE) as WindowManager
                   val params = WindowManager.LayoutParams(
                       1, 1,
@@ -169,13 +417,21 @@ jobs:
 
                   val view = View(this)
                   view.setOnTouchListener { _, e ->
-                      if (e.action == MotionEvent.ACTION_OUTSIDE) {
-                          soundPool?.play(soundId, 1f, 1f, 1, 0, 1f)
+                      if (e.action == MotionEvent.ACTION_OUTSIDE && !shizukuActive) {
+                          playTap()
                       }
                       false
                   }
                   overlay = view
                   wm.addView(view, params)
+
+                  try {
+                      Shizuku.addBinderReceivedListenerSticky(binderReceived)
+                      Shizuku.addBinderDeadListener(binderDead)
+                      Shizuku.addRequestPermissionResultListener(permissionResult)
+                  } catch (e: Throwable) {
+                  }
+                  tryBindShizuku()
               }
 
               override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
@@ -183,10 +439,21 @@ jobs:
               override fun onInterrupt() {}
 
               override fun onDestroy() {
+                  try {
+                      Shizuku.removeBinderReceivedListener(binderReceived)
+                      Shizuku.removeBinderDeadListener(binderDead)
+                      Shizuku.removeRequestPermissionResultListener(permissionResult)
+                      if (bound) Shizuku.unbindUserService(userServiceArgs, connection, true)
+                  } catch (e: Throwable) {
+                  }
+                  shizukuActive = false
+                  bound = false
+                  running = false
+                  TapAudio.restoreAlarm(this)
                   overlay?.let {
                       try {
                           (getSystemService(WINDOW_SERVICE) as WindowManager).removeView(it)
-                      } catch (_: Exception) {
+                      } catch (e: Exception) {
                       }
                   }
                   overlay = null
@@ -202,17 +469,38 @@ jobs:
 
           import android.app.Activity
           import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.media.AudioAttributes
+          import android.media.SoundPool
+          import android.net.Uri
           import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
           import android.provider.Settings
           import android.widget.Button
           import android.widget.LinearLayout
+          import android.widget.SeekBar
           import android.widget.TextView
+          import android.widget.Toast
+          import rikka.shizuku.Shizuku
 
           class MainActivity : Activity() {
+
+              private lateinit var status: TextView
+              private lateinit var volLabel: TextView
+              private var testPool: SoundPool? = null
+              private var testId = 0
+
+              private val permListener =
+                  Shizuku.OnRequestPermissionResultListener { _, _ -> runOnUiThread { updateStatus() } }
+
+              private val binderListener =
+                  Shizuku.OnBinderReceivedListener { runOnUiThread { updateStatus() } }
+
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
 
-                  val pad = (24 * resources.displayMetrics.density).toInt()
+                  val pad = (20 * resources.displayMetrics.density).toInt()
                   val layout = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
                       setPadding(pad, pad, pad, pad)
@@ -220,29 +508,163 @@ jobs:
 
                   val info = TextView(this).apply {
                       text = "Tap Sound\n\n" +
-                          "1. Tap the button below.\n" +
-                          "2. Open Tap Sound in the list and turn it ON.\n" +
-                          "3. If Android says restricted setting: App info > menu > " +
-                          "Allow restricted settings, then try again.\n\n" +
-                          "After that, every touch anywhere plays a tap sound."
-                      textSize = 16f
+                          "Step 1: Turn ON Tap Sound in Accessibility settings.\n" +
+                          "Step 2: Open Shizuku and start it (Wireless debugging).\n" +
+                          "Step 3: Press Allow Shizuku access.\n\n" +
+                          "When all three below say YES, every finger plays a tap sound."
+                      textSize = 15f
                   }
 
-                  val button = Button(this).apply {
-                      text = "Open Accessibility Settings"
-                      setOnClickListener {
-                          startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                      }
+                  status = TextView(this).apply {
+                      textSize = 16f
+                      setPadding(0, pad, 0, pad)
+                  }
+
+                  volLabel = TextView(this).apply {
+                      textSize = 16f
+                      text = "Tap volume: " + TapAudio.percent(this@MainActivity) + "%"
+                  }
+                  val seek = SeekBar(this).apply {
+                      max = 100
+                      progress = TapAudio.percent(this@MainActivity)
+                      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                          override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                              TapAudio.setPercent(this@MainActivity, p)
+                              volLabel.text = "Tap volume: " + p + "%"
+                          }
+
+                          override fun onStartTrackingTouch(sb: SeekBar?) {}
+
+                          override fun onStopTrackingTouch(sb: SeekBar?) {}
+                      })
+                  }
+                  val test = Button(this).apply {
+                      text = "Test tap sound"
+                      setOnClickListener { playTest() }
+                  }
+
+                  val b1 = Button(this).apply {
+                      text = "1. Open Accessibility Settings"
+                      setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                  }
+                  val b2 = Button(this).apply {
+                      text = "2. Open Shizuku"
+                      setOnClickListener { openShizuku() }
+                  }
+                  val b3 = Button(this).apply {
+                      text = "3. Allow Shizuku access"
+                      setOnClickListener { requestShizuku() }
+                  }
+                  val b4 = Button(this).apply {
+                      text = "Refresh status"
+                      setOnClickListener { updateStatus() }
                   }
 
                   layout.addView(info)
-                  layout.addView(button)
+                  layout.addView(status)
+                  layout.addView(volLabel)
+                  layout.addView(seek)
+                  layout.addView(test)
+                  layout.addView(b1)
+                  layout.addView(b2)
+                  layout.addView(b3)
+                  layout.addView(b4)
                   setContentView(layout)
+
+                  val pool = SoundPool.Builder()
+                      .setMaxStreams(2)
+                      .setAudioAttributes(
+                          AudioAttributes.Builder()
+                              .setUsage(AudioAttributes.USAGE_ALARM)
+                              .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                              .build()
+                      )
+                      .build()
+                  testId = pool.load(this, R.raw.tap, 1)
+                  testPool = pool
+
+                  try {
+                      Shizuku.addRequestPermissionResultListener(permListener)
+                      Shizuku.addBinderReceivedListener(binderListener)
+                  } catch (e: Throwable) {
+                  }
+              }
+
+              private fun playTest() {
+                  val g = TapAudio.gain
+                  if (TapSoundService.running) {
+                      testPool?.play(testId, g, g, 1, 0, 1f)
+                  } else {
+                      TapAudio.pinAlarmMax(this)
+                      testPool?.play(testId, g, g, 1, 0, 1f)
+                      Handler(Looper.getMainLooper()).postDelayed({
+                          if (!TapSoundService.running) TapAudio.restoreAlarm(this)
+                      }, 800)
+                  }
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  updateStatus()
+              }
+
+              override fun onDestroy() {
+                  testPool?.release()
+                  testPool = null
+                  try {
+                      Shizuku.removeRequestPermissionResultListener(permListener)
+                      Shizuku.removeBinderReceivedListener(binderListener)
+                  } catch (e: Throwable) {
+                  }
+                  super.onDestroy()
+              }
+
+              private fun updateStatus() {
+                  var running = false
+                  var allowed = false
+                  try {
+                      running = Shizuku.pingBinder()
+                      if (running) {
+                          allowed = Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+                      }
+                  } catch (e: Throwable) {
+                  }
+                  val reader = TapSoundService.shizukuActive
+                  status.text = "Shizuku running: " + yn(running) + "\n" +
+                      "Shizuku access allowed: " + yn(allowed) + "\n" +
+                      "Multi-touch active: " + yn(reader)
+              }
+
+              private fun yn(b: Boolean) = if (b) "YES" else "NO"
+
+              private fun openShizuku() {
+                  val intent = packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")
+                  if (intent != null) {
+                      startActivity(intent)
+                  } else {
+                      Toast.makeText(this, "Shizuku is not installed. Opening download page.", Toast.LENGTH_LONG).show()
+                      startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://shizuku.rikka.app/download/")))
+                  }
+              }
+
+              private fun requestShizuku() {
+                  try {
+                      if (!Shizuku.pingBinder()) {
+                          Toast.makeText(this, "Start Shizuku first.", Toast.LENGTH_LONG).show()
+                      } else if (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED) {
+                          Toast.makeText(this, "Already allowed.", Toast.LENGTH_SHORT).show()
+                      } else {
+                          Shizuku.requestPermission(100)
+                      }
+                  } catch (e: Throwable) {
+                      Toast.makeText(this, "Start Shizuku first.", Toast.LENGTH_LONG).show()
+                  }
+                  updateStatus()
               }
           }
           EOF
 
-          python3 - <<'EOF'
+          cat > make_wav.py <<'EOF'
           import wave, struct, math
           rate = 48000
           n = int(rate * 0.025)
@@ -254,9 +676,11 @@ jobs:
               t = i / rate
               attack = min(1.0, i / (rate * 0.001))
               v = math.sin(2 * math.pi * 2200 * t) * math.exp(-t * 180) * attack
-              w.writeframes(struct.pack("<h", int(v * 24000)))
+              w.writeframes(struct.pack("<h", int(v * 30000)))
           w.close()
           EOF
+
+          python3 make_wav.py
 
       - uses: gradle/actions/setup-gradle@v4
         with:
