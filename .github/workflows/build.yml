@@ -61,10 +61,10 @@ jobs:
               compileSdk = 34
               defaultConfig {
                   applicationId = "com.yami.tapsound"
-                  minSdk = 24
+                  minSdk = 26
                   targetSdk = 34
-                  versionCode = 2
-                  versionName = "2.0"
+                  versionCode = 3
+                  versionName = "3.0"
               }
               buildFeatures {
                   aidl = true
@@ -220,6 +220,138 @@ jobs:
           }
           EOF
 
+          cat > app/src/main/java/com/yami/tapsound/TapMixer.kt <<'EOF'
+          package com.yami.tapsound
+
+          import android.content.Context
+          import android.media.AudioAttributes
+          import android.media.AudioFormat
+          import android.media.AudioManager
+          import android.media.AudioTrack
+          import android.os.Process
+          import java.util.concurrent.ConcurrentLinkedQueue
+
+          // Always-on low-latency audio stream. A tap just adds a click to the next tiny
+          // audio buffer, so the delay is small and the same for every tap.
+          class TapMixer(ctx: Context) {
+
+              private val rate: Int
+              private val frames: Int
+              private val click: FloatArray
+              private val queue = ConcurrentLinkedQueue<Float>()
+              private val maxVoices = 16
+              private val vpos = IntArray(maxVoices) { -1 }
+              private val vgain = FloatArray(maxVoices)
+
+              @Volatile
+              private var running = false
+
+              init {
+                  val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                  rate = am.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toIntOrNull() ?: 48000
+                  frames = am.getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER)?.toIntOrNull() ?: 256
+                  val n = (rate * 0.022).toInt()
+                  val fade = (rate * 0.004).toInt()
+                  val attackLen = rate * 0.001
+                  click = FloatArray(n) { i ->
+                      val t = i.toDouble() / rate
+                      val attack = minOf(1.0, i / attackLen)
+                      val tail = minOf(1.0, (n - i).toDouble() / fade)
+                      (Math.sin(2.0 * Math.PI * 1800.0 * t) * Math.exp(-t * 160.0) * attack * tail * 0.45).toFloat()
+                  }
+              }
+
+              fun start() {
+                  if (running) return
+                  val channel = AudioFormat.CHANNEL_OUT_STEREO
+                  val enc = AudioFormat.ENCODING_PCM_16BIT
+                  val minBuf = AudioTrack.getMinBufferSize(rate, channel, enc)
+                  val wanted = frames * 2 * 2 * 3
+                  val track = AudioTrack.Builder()
+                      .setAudioAttributes(
+                          AudioAttributes.Builder()
+                              .setUsage(AudioAttributes.USAGE_ALARM)
+                              .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                              .build()
+                      )
+                      .setAudioFormat(
+                          AudioFormat.Builder()
+                              .setSampleRate(rate)
+                              .setEncoding(enc)
+                              .setChannelMask(channel)
+                              .build()
+                      )
+                      .setTransferMode(AudioTrack.MODE_STREAM)
+                      .setBufferSizeInBytes(maxOf(minBuf, wanted))
+                      .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                      .build()
+                  try {
+                      track.setBufferSizeInFrames(frames * 3)
+                  } catch (e: Exception) {
+                  }
+                  track.play()
+                  running = true
+                  Thread { loop(track) }.start()
+              }
+
+              fun stop() {
+                  running = false
+              }
+
+              fun trigger(gain: Float) {
+                  queue.offer(gain)
+              }
+
+              private fun loop(track: AudioTrack) {
+                  try {
+                      Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+                  } catch (e: Exception) {
+                  }
+                  val mix = FloatArray(frames)
+                  val out = ShortArray(frames * 2)
+                  while (running) {
+                      var g = queue.poll()
+                      while (g != null) {
+                          for (v in 0 until maxVoices) {
+                              if (vpos[v] < 0) {
+                                  vpos[v] = 0
+                                  vgain[v] = g
+                                  break
+                              }
+                          }
+                          g = queue.poll()
+                      }
+                      java.util.Arrays.fill(mix, 0f)
+                      for (v in 0 until maxVoices) {
+                          var p = vpos[v]
+                          if (p < 0) continue
+                          val gain = vgain[v]
+                          var i = 0
+                          while (i < frames && p < click.size) {
+                              mix[i] += click[p] * gain
+                              i++
+                              p++
+                          }
+                          vpos[v] = if (p >= click.size) -1 else p
+                      }
+                      for (i in 0 until frames) {
+                          val x = Math.tanh(mix[i].toDouble()).toFloat()
+                          val sample = (x * 32000f).toInt().toShort()
+                          out[2 * i] = sample
+                          out[2 * i + 1] = sample
+                      }
+                      val written = track.write(out, 0, out.size)
+                      if (written < 0) break
+                  }
+                  try {
+                      track.stop()
+                  } catch (e: Exception) {
+                  }
+                  track.release()
+              }
+          }
+          EOF
+
           cat > app/src/main/java/com/yami/tapsound/TouchReaderService.kt <<'EOF'
           package com.yami.tapsound
 
@@ -301,8 +433,6 @@ jobs:
           import android.content.ServiceConnection
           import android.content.pm.PackageManager
           import android.graphics.PixelFormat
-          import android.media.AudioAttributes
-          import android.media.SoundPool
           import android.os.IBinder
           import android.view.Gravity
           import android.view.MotionEvent
@@ -318,10 +448,10 @@ jobs:
                   var shizukuActive = false
                   @Volatile
                   var running = false
+                  @Volatile
+                  var mixer: TapMixer? = null
               }
 
-              private var soundPool: SoundPool? = null
-              private var soundId = 0
               private var overlay: View? = null
               private var bound = false
 
@@ -381,8 +511,7 @@ jobs:
               }
 
               private fun playTap() {
-                  val g = TapAudio.gain
-                  soundPool?.play(soundId, g, g, 1, 0, 1f)
+                  mixer?.trigger(TapAudio.gain)
               }
 
               override fun onServiceConnected() {
@@ -391,17 +520,9 @@ jobs:
                   TapAudio.load(this)
                   TapAudio.pinAlarmMax(this)
 
-                  val pool = SoundPool.Builder()
-                      .setMaxStreams(8)
-                      .setAudioAttributes(
-                          AudioAttributes.Builder()
-                              .setUsage(AudioAttributes.USAGE_ALARM)
-                              .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                              .build()
-                      )
-                      .build()
-                  soundId = pool.load(this, R.raw.tap, 1)
-                  soundPool = pool
+                  val m = TapMixer(this)
+                  m.start()
+                  mixer = m
 
                   // Fallback: single-touch detection. Only plays when the multi-touch reader is not active.
                   val wm = getSystemService(WINDOW_SERVICE) as WindowManager
@@ -449,6 +570,8 @@ jobs:
                   shizukuActive = false
                   bound = false
                   running = false
+                  mixer?.stop()
+                  mixer = null
                   TapAudio.restoreAlarm(this)
                   overlay?.let {
                       try {
@@ -457,8 +580,6 @@ jobs:
                       }
                   }
                   overlay = null
-                  soundPool?.release()
-                  soundPool = null
                   super.onDestroy()
               }
           }
@@ -470,8 +591,6 @@ jobs:
           import android.app.Activity
           import android.content.Intent
           import android.content.pm.PackageManager
-          import android.media.AudioAttributes
-          import android.media.SoundPool
           import android.net.Uri
           import android.os.Bundle
           import android.os.Handler
@@ -488,8 +607,6 @@ jobs:
 
               private lateinit var status: TextView
               private lateinit var volLabel: TextView
-              private var testPool: SoundPool? = null
-              private var testId = 0
 
               private val permListener =
                   Shizuku.OnRequestPermissionResultListener { _, _ -> runOnUiThread { updateStatus() } }
@@ -571,18 +688,6 @@ jobs:
                   layout.addView(b4)
                   setContentView(layout)
 
-                  val pool = SoundPool.Builder()
-                      .setMaxStreams(2)
-                      .setAudioAttributes(
-                          AudioAttributes.Builder()
-                              .setUsage(AudioAttributes.USAGE_ALARM)
-                              .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                              .build()
-                      )
-                      .build()
-                  testId = pool.load(this, R.raw.tap, 1)
-                  testPool = pool
-
                   try {
                       Shizuku.addRequestPermissionResultListener(permListener)
                       Shizuku.addBinderReceivedListener(binderListener)
@@ -592,14 +697,18 @@ jobs:
 
               private fun playTest() {
                   val g = TapAudio.gain
-                  if (TapSoundService.running) {
-                      testPool?.play(testId, g, g, 1, 0, 1f)
+                  val live = TapSoundService.mixer
+                  if (TapSoundService.running && live != null) {
+                      live.trigger(g)
                   } else {
                       TapAudio.pinAlarmMax(this)
-                      testPool?.play(testId, g, g, 1, 0, 1f)
+                      val temp = TapMixer(this)
+                      temp.start()
+                      Handler(Looper.getMainLooper()).postDelayed({ temp.trigger(g) }, 150)
                       Handler(Looper.getMainLooper()).postDelayed({
+                          temp.stop()
                           if (!TapSoundService.running) TapAudio.restoreAlarm(this)
-                      }, 800)
+                      }, 900)
                   }
               }
 
@@ -609,8 +718,6 @@ jobs:
               }
 
               override fun onDestroy() {
-                  testPool?.release()
-                  testPool = null
                   try {
                       Shizuku.removeRequestPermissionResultListener(permListener)
                       Shizuku.removeBinderReceivedListener(binderListener)
@@ -663,24 +770,6 @@ jobs:
               }
           }
           EOF
-
-          cat > make_wav.py <<'EOF'
-          import wave, struct, math
-          rate = 48000
-          n = int(rate * 0.025)
-          w = wave.open("app/src/main/res/raw/tap.wav", "wb")
-          w.setnchannels(1)
-          w.setsampwidth(2)
-          w.setframerate(rate)
-          for i in range(n):
-              t = i / rate
-              attack = min(1.0, i / (rate * 0.001))
-              v = math.sin(2 * math.pi * 2200 * t) * math.exp(-t * 180) * attack
-              w.writeframes(struct.pack("<h", int(v * 30000)))
-          w.close()
-          EOF
-
-          python3 make_wav.py
 
       - uses: gradle/actions/setup-gradle@v4
         with:
