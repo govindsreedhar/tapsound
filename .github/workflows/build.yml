@@ -165,19 +165,17 @@ jobs:
           package com.yami.tapsound
 
           import android.content.Context
-          import android.media.AudioManager
 
           object TapAudio {
               private const val PREFS = "tap_prefs"
-              private const val KEY = "volume"
+              private const val KEY = "volume_v2"
 
+              // Slider is 0..200 (percent). 100 = normal. Above 100 boosts the tap sound.
               @Volatile
-              var gain = 0.64f
-
-              private var savedAlarm = -1
+              var gain = 1.0f
 
               fun percent(ctx: Context): Int =
-                  ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt(KEY, 80)
+                  ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt(KEY, 100)
 
               fun setPercent(ctx: Context, p: Int) {
                   ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putInt(KEY, p).apply()
@@ -191,31 +189,6 @@ jobs:
               private fun curve(p: Int): Float {
                   val x = p / 100f
                   return x * x
-              }
-
-              // The click uses the ALARM volume channel. We lock that channel at maximum
-              // and control loudness only with the in-app slider.
-              fun pinAlarmMax(ctx: Context) {
-                  try {
-                      val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                      if (savedAlarm < 0) savedAlarm = am.getStreamVolume(AudioManager.STREAM_ALARM)
-                      am.setStreamVolume(
-                          AudioManager.STREAM_ALARM,
-                          am.getStreamMaxVolume(AudioManager.STREAM_ALARM),
-                          0
-                      )
-                  } catch (e: Exception) {
-                  }
-              }
-
-              fun restoreAlarm(ctx: Context) {
-                  if (savedAlarm < 0) return
-                  try {
-                      val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                      am.setStreamVolume(AudioManager.STREAM_ALARM, savedAlarm, 0)
-                  } catch (e: Exception) {
-                  }
-                  savedAlarm = -1
               }
           }
           EOF
@@ -233,6 +206,8 @@ jobs:
 
           // Always-on low-latency audio stream. A tap just adds a click to the next tiny
           // audio buffer, so the delay is small and the same for every tap.
+          // It plays on the normal media route, so it follows the phone volume and moves to
+          // the headset automatically (and back) when you connect or disconnect one.
           class TapMixer(ctx: Context) {
 
               private val rate: Int
@@ -240,8 +215,6 @@ jobs:
               private val click: FloatArray
               private val queue = ConcurrentLinkedQueue<Float>()
               private val maxVoices = 16
-              private val vpos = IntArray(maxVoices) { -1 }
-              private val vgain = FloatArray(maxVoices)
 
               @Volatile
               private var running = false
@@ -270,7 +243,7 @@ jobs:
                   val track = AudioTrack.Builder()
                       .setAudioAttributes(
                           AudioAttributes.Builder()
-                              .setUsage(AudioAttributes.USAGE_ALARM)
+                              .setUsage(AudioAttributes.USAGE_GAME)
                               .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                               .build()
                       )
@@ -307,6 +280,8 @@ jobs:
                       Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
                   } catch (e: Exception) {
                   }
+                  val vpos = IntArray(maxVoices) { -1 }
+                  val vgain = FloatArray(maxVoices)
                   val mix = FloatArray(frames)
                   val out = ShortArray(frames * 2)
                   while (running) {
@@ -518,7 +493,6 @@ jobs:
                   super.onServiceConnected()
                   running = true
                   TapAudio.load(this)
-                  TapAudio.pinAlarmMax(this)
 
                   val m = TapMixer(this)
                   m.start()
@@ -572,7 +546,6 @@ jobs:
                   running = false
                   mixer?.stop()
                   mixer = null
-                  TapAudio.restoreAlarm(this)
                   overlay?.let {
                       try {
                           (getSystemService(WINDOW_SERVICE) as WindowManager).removeView(it)
@@ -628,7 +601,9 @@ jobs:
                           "Step 1: Turn ON Tap Sound in Accessibility settings.\n" +
                           "Step 2: Open Shizuku and start it (Wireless debugging).\n" +
                           "Step 3: Press Allow Shizuku access.\n\n" +
-                          "When all three below say YES, every finger plays a tap sound."
+                          "When all three below say YES, every finger plays a tap sound.\n\n" +
+                          "The tap sound follows your phone (or headset) volume, like the music. " +
+                          "Use the slider to make the tap louder or quieter than the music. 100% is normal, up to 200% boosts it."
                       textSize = 15f
                   }
 
@@ -642,7 +617,7 @@ jobs:
                       text = "Tap volume: " + TapAudio.percent(this@MainActivity) + "%"
                   }
                   val seek = SeekBar(this).apply {
-                      max = 100
+                      max = 200
                       progress = TapAudio.percent(this@MainActivity)
                       setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                           override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
@@ -701,14 +676,10 @@ jobs:
                   if (TapSoundService.running && live != null) {
                       live.trigger(g)
                   } else {
-                      TapAudio.pinAlarmMax(this)
                       val temp = TapMixer(this)
                       temp.start()
                       Handler(Looper.getMainLooper()).postDelayed({ temp.trigger(g) }, 150)
-                      Handler(Looper.getMainLooper()).postDelayed({
-                          temp.stop()
-                          if (!TapSoundService.running) TapAudio.restoreAlarm(this)
-                      }, 900)
+                      Handler(Looper.getMainLooper()).postDelayed({ temp.stop() }, 900)
                   }
               }
 
