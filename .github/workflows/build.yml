@@ -193,6 +193,51 @@ jobs:
           }
           EOF
 
+          cat > app/src/main/java/com/yami/tapsound/TapSounds.kt <<'EOF'
+          package com.yami.tapsound
+
+          import java.util.Random
+          import kotlin.math.PI
+          import kotlin.math.exp
+          import kotlin.math.sin
+
+          // The tap sound: PJSK-style, exactly 22 ms long.
+          object TapSounds {
+              fun build(rate: Int): FloatArray {
+                  val n = (rate * 0.022).toInt()
+                  val fade = (rate * 0.004).toInt()
+                  val attackLen = rate * 0.003
+                  val rnd = Random(7)
+                  var prevNoise = 0.0
+                  val raw = DoubleArray(n)
+                  for (i in 0 until n) {
+                      val t = i.toDouble() / rate
+                      val noise = rnd.nextDouble() * 2.0 - 1.0
+                      val hp = noise - prevNoise
+                      prevNoise = noise
+                      val v = (
+                          0.24 * sin(2.0 * PI * 1200.0 * t) +
+                              0.29 * sin(2.0 * PI * 2452.0 * t) +
+                              1.0 * sin(2.0 * PI * 4189.0 * t) * exp(-t * 40.0) +
+                              0.46 * sin(2.0 * PI * 5976.0 * t) +
+                              0.81 * sin(2.0 * PI * 9292.0 * t) +
+                              0.25 * sin(2.0 * PI * 10746.0 * t) +
+                              hp * 0.1 * exp(-t * 50.0)
+                          ) * exp(-t * 10.0)
+                      val attack = minOf(1.0, i / attackLen)
+                      val tail = minOf(1.0, (n - i).toDouble() / fade)
+                      raw[i] = v * attack * tail
+                  }
+                  var peak = 0.0
+                  for (v in raw) {
+                      if (Math.abs(v) > peak) peak = Math.abs(v)
+                  }
+                  val scale = if (peak > 0.0) 0.75 / peak else 1.0
+                  return FloatArray(n) { (raw[it] * scale).toFloat() }
+              }
+          }
+          EOF
+
           cat > app/src/main/java/com/yami/tapsound/TapMixer.kt <<'EOF'
           package com.yami.tapsound
 
@@ -212,7 +257,8 @@ jobs:
 
               private val rate: Int
               private val frames: Int
-              private val click: FloatArray
+              @Volatile
+              private var click: FloatArray
               private val queue = ConcurrentLinkedQueue<Float>()
               private val maxVoices = 16
 
@@ -223,15 +269,7 @@ jobs:
                   val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
                   rate = am.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toIntOrNull() ?: 48000
                   frames = am.getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER)?.toIntOrNull() ?: 256
-                  val n = (rate * 0.022).toInt()
-                  val fade = (rate * 0.004).toInt()
-                  val attackLen = rate * 0.001
-                  click = FloatArray(n) { i ->
-                      val t = i.toDouble() / rate
-                      val attack = minOf(1.0, i / attackLen)
-                      val tail = minOf(1.0, (n - i).toDouble() / fade)
-                      (Math.sin(2.0 * Math.PI * 2800.0 * t) * Math.exp(-t * 110.0) * attack * tail * 0.85).toFloat()
-                  }
+                  click = TapSounds.build(rate)
               }
 
               fun start() {
@@ -297,17 +335,18 @@ jobs:
                           g = queue.poll()
                       }
                       java.util.Arrays.fill(mix, 0f)
+                      val c = click
                       for (v in 0 until maxVoices) {
                           var p = vpos[v]
                           if (p < 0) continue
                           val gain = vgain[v]
                           var i = 0
-                          while (i < frames && p < click.size) {
-                              mix[i] += click[p] * gain
+                          while (i < frames && p < c.size) {
+                              mix[i] += c[p] * gain
                               i++
                               p++
                           }
-                          vpos[v] = if (p >= click.size) -1 else p
+                          vpos[v] = if (p >= c.size) -1 else p
                       }
                       for (i in 0 until frames) {
                           val x = Math.tanh(mix[i].toDouble()).toFloat()
