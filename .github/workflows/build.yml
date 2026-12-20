@@ -170,7 +170,7 @@ jobs:
               private const val PREFS = "tap_prefs"
               private const val KEY = "volume_v2"
 
-              // Slider is 0..200 (percent). 100 = normal. Above 100 boosts the tap sound.
+              // Slider is 0..400 (percent). 100 = normal. Above 100 boosts the tap sound.
               @Volatile
               var gain = 1.0f
 
@@ -230,7 +230,7 @@ jobs:
                       val t = i.toDouble() / rate
                       val attack = minOf(1.0, i / attackLen)
                       val tail = minOf(1.0, (n - i).toDouble() / fade)
-                      (Math.sin(2.0 * Math.PI * 1800.0 * t) * Math.exp(-t * 160.0) * attack * tail * 0.45).toFloat()
+                      (Math.sin(2.0 * Math.PI * 2800.0 * t) * Math.exp(-t * 110.0) * attack * tail * 0.85).toFloat()
                   }
               }
 
@@ -603,7 +603,7 @@ jobs:
                           "Step 3: Press Allow Shizuku access.\n\n" +
                           "When all three below say YES, every finger plays a tap sound.\n\n" +
                           "The tap sound follows your phone (or headset) volume, like the music. " +
-                          "Use the slider to make the tap louder or quieter than the music. 100% is normal, up to 200% boosts it."
+                          "Use the slider to make the tap louder or quieter than the music. 100% is normal, up to 400% gives a strong boost."
                       textSize = 15f
                   }
 
@@ -617,7 +617,7 @@ jobs:
                       text = "Tap volume: " + TapAudio.percent(this@MainActivity) + "%"
                   }
                   val seek = SeekBar(this).apply {
-                      max = 200
+                      max = 400
                       progress = TapAudio.percent(this@MainActivity)
                       setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                           override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
